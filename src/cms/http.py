@@ -28,6 +28,7 @@ import contextlib
 import json
 import ssl
 import socket
+import threading
 
 import requests as req
 from requests.adapters import HTTPAdapter
@@ -128,6 +129,22 @@ _orig_create_connection = None
 # TypeError；需归一化为 None（使用系统默认超时）。不同版本 urllib3 可能传 None 或该哨兵。
 _GLOBAL_DEFAULT_TIMEOUT = getattr(socket, "_GLOBAL_DEFAULT_TIMEOUT", None)
 
+# 原始的 socket.getaddrinfo（在任何补丁之前保存）
+_orig_getaddrinfo = socket.getaddrinfo
+
+# 线程局部的解析覆盖：TLS Happy Eyeballs 需要「把 getaddrinfo 钉到某个 IP」，
+# 以前直接改写全局 socket.getaddrinfo —— 在 Flask 多线程 + 检测超时后台线程未退出时，
+# 会泄漏成全局状态：其它线程/后续请求都被钉死在旧 IP 上，表现为「网络已恢复但一直超时，
+# 必须重启软件才正常」。改为线程局部覆盖，只影响当前连接线程。
+_resolve_local = threading.local()
+
+
+def _resolve_with_override(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM):
+    override = getattr(_resolve_local, "gai", None)
+    if override is not None:
+        return override(host, port, family, type, 0, 0)
+    return _orig_getaddrinfo(host, port, family, type)
+
 
 def _force_ipv4_create_connection(address, *args, **kwargs):
     """强制仅 IPv4 的 create_connection（兼容 urllib3 各版本签名）。
@@ -142,8 +159,12 @@ def _force_ipv4_create_connection(address, *args, **kwargs):
     """
     try:
         return _force_ipv4_create_connection_impl(address, *args, **kwargs)
+    except OSError:
+        # 连接本身的失败（超时/被拒/RST）：原样抛出，不再用原实现重试一遍——
+        # 原实现可能再走 IPv6 并重复等待，拖长检测耗时。
+        raise
     except Exception:
-        # 任何异常都回退 urllib3 原实现，绝不扩散成「全部连接失败」
+        # 非连接类异常（老版本参数签名差异等）才回退原实现，绝不扩散成「全部连接失败」
         if _orig_create_connection is not None:
             return _orig_create_connection(address, *args, **kwargs)
         raise
@@ -156,7 +177,7 @@ def _force_ipv4_create_connection_impl(address, *args, **kwargs):
     # 优先解析 IPv4
     infos = []
     try:
-        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        infos = _resolve_with_override(host, port, socket.AF_INET, socket.SOCK_STREAM)
     except OSError:
         infos = []
     if not infos:
@@ -211,25 +232,15 @@ _install_ipv4_connection_patch()
 
 @contextlib.contextmanager
 def _prefer_ipv4():
-    """在 with 作用域内把地址解析结果过滤为「只用 IPv4」。
+    """兼容保留的上下文管理器（不再修改全局 socket.getaddrinfo）。
 
-    有 IPv4 结果时**彻底排除 IPv6**：urllib3 的 create_connection 只会拿到 IPv4 地址，
-    连 IPv6 都不会去碰，从根上避免「Windows 优先试 IPv6 被源站 RST（10054）」。
-    仅当该主机确实没有任何 IPv4 时，才回退到原始列表（兜住「仅 IPv6 可达」源）。
-    该写法不依赖 urllib3 版本，对所有 requests 调用透明、无 PoolKey 兼容问题。
+    地址族策略已由 _force_ipv4_create_connection（连接层 AF_INET 解析）与
+    urllib3.connection.getaddrinfo 的一次性 IPv4 过滤补丁保证。这里刻意不做全局
+    monkeypatch：Flask 多线程下多个请求并发 patch/restore 会互相覆盖；更严重的是
+    被检测硬超时丢下的后台线程若还停在 with 内（或停在 TLS 回退的 IP 固定补丁里），
+    会把全局解析结果泄漏给之后所有请求，造成「网络已恢复但一直超时，重启才好」。
     """
-    orig = socket.getaddrinfo
-
-    def _gai_prefer(host, port, family=socket.AF_UNSPEC, type=0, proto=0, flags=0):
-        results = orig(host, port, family, type, proto, flags)
-        ipv4 = [r for r in results if r[0] == socket.AF_INET]
-        return ipv4 if ipv4 else results
-
-    socket.getaddrinfo = _gai_prefer
-    try:
-        yield
-    finally:
-        socket.getaddrinfo = orig
+    yield
 
 
 class _PreferIpv4Session(req.Session):
@@ -253,15 +264,16 @@ class _TlsHappyEyeballsHTTPSConnection(HTTPSConnection):
         try:
             super().connect()
             return
-        except (ssl.SSLError, OSError, ProtocolError) as _first:
+        except Exception as _first:
+            # urllib3 1.x/2.x 的异常类型不同（SSLError / NewConnectionError / ConnectTimeoutError
+            # 等未必是 OSError 子类），统一兜住再尝试其它 IPv4 节点；全部失败时抛出最后一个。
             self._connect_tls_fallback(_first)
 
     def _connect_tls_fallback(self, first_err):
-        real_gai = socket.getaddrinfo
         last = first_err
         try:
             try:
-                infos = real_gai(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+                infos = _orig_getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
             except Exception:
                 raise first_err
             ips = []
@@ -272,12 +284,14 @@ class _TlsHappyEyeballsHTTPSConnection(HTTPSConnection):
             if not ips:
                 raise first_err
             for ip in ips:
-                # 临时把 getaddrinfo 钉到单一 IPv4，让 urllib3 走完整 TLS 握手试这个 IP
+                # 线程局部地把解析钉到单一 IPv4（不动全局 socket.getaddrinfo），
+                # 让 urllib3 走完整 TLS 握手试这个 IP。
                 def _one(host, port, family=socket.AF_UNSPEC, type=0, proto=0, flags=0, _ip=ip):
                     fam = socket.AF_INET if family == socket.AF_UNSPEC else family
                     return [(fam, socket.SOCK_STREAM, 6, "", (_ip, port))]
 
-                socket.getaddrinfo = _one
+                prev = getattr(_resolve_local, "gai", None)
+                _resolve_local.gai = _one
                 try:
                     # 先清理上一次可能残留的半握手 socket
                     try:
@@ -288,15 +302,13 @@ class _TlsHappyEyeballsHTTPSConnection(HTTPSConnection):
                     self.sock = None
                     super().connect()
                     return
-                except (ssl.SSLError, OSError, ProtocolError) as _e:
+                except Exception as _e:
                     last = _e
                     continue
                 finally:
-                    socket.getaddrinfo = real_gai
+                    _resolve_local.gai = prev
         except Exception:
             pass
-        finally:
-            socket.getaddrinfo = real_gai
         raise last
 
 
@@ -351,6 +363,23 @@ def _build_session() -> _PreferIpv4Session:
 # 单例：CMS 全链路（探测 / 分类 / 列表 / 详情）共用，享受 keep-alive 与自动重试。
 cms_session: _PreferIpv4Session = _build_session()
 bind_session(cms_session)  # 策略切换（设置中心开关）时实时同步 trust_env
+
+
+def reset_cms_connections() -> None:
+    """清空 CMS 会话的底层连接池（保留 headers / cookies 配置）。
+
+    用于网络环境切换（如关闭/切换代理）、检测超时后丢弃可能已失效或卡死的
+    keep-alive 连接。requests 的 HTTPAdapter.close() 会清空 urllib3 PoolManager
+    的连接池；适配器仍挂载在 Session 上，之后请求会重建全新连接，无需重启进程。
+    """
+    try:
+        for adapter in list(cms_session.adapters.values()):
+            try:
+                adapter.close()
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 # ── Cloudflare 等「浏览器验证」墙识别与浏览器引擎回退 ──────────
@@ -480,11 +509,8 @@ def _browser_get(url: str, headers=None, timeout: int = 30):
     return resp
 
 
-def cms_get(url: str, headers=None, timeout: int = 30):
-    """CMS 统一 GET：先走 requests（快）；若命中 Cloudflare 等 JS 验证墙，
-    自动回退到浏览器引擎（playwright + 系统 Edge/Chrome）求解后再取数据。
-    playwright 未安装或浏览器不可用时不抛错，保留原始 403 响应以触发友好提示。
-    """
+def _cms_get_once(url: str, headers=None, timeout: int = 30):
+    """单次 CMS GET（含 Cloudflare 验证墙的浏览器引擎回退）。"""
     try:
         resp = cms_session.get(url, headers=headers, timeout=timeout)
     except req.exceptions.HTTPError as e:
@@ -501,3 +527,18 @@ def cms_get(url: str, headers=None, timeout: int = 30):
         except Exception:
             return resp
     return resp
+
+
+def cms_get(url: str, headers=None, timeout: int = 30):
+    """CMS 统一 GET：先走 requests（快）；若命中 Cloudflare 等 JS 验证墙，
+    自动回退到浏览器引擎（playwright + 系统 Edge/Chrome）求解后再取数据。
+    playwright 未安装或浏览器不可用时不抛错，保留原始 403 响应以触发友好提示。
+
+    网络切换（关闭代理 / 换网）后连接池里可能残留旧 keep-alive 连接，或上一轮请求
+    还卡在半开连接上：首次连接/超时失败时清空连接池并重试一次，避免必须重启软件。
+    """
+    try:
+        return _cms_get_once(url, headers=headers, timeout=timeout)
+    except (req.exceptions.ConnectionError, req.exceptions.Timeout):
+        reset_cms_connections()
+        return _cms_get_once(url, headers=headers, timeout=timeout)

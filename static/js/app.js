@@ -103,6 +103,9 @@ function app() {
         _skip: {},
         _observer: null,
         _urlFetchTimer: null,
+        _urlFetchSeq: 0,     // 分类拉取请求序号：丢弃过期响应，避免把上一个源/旧地址的分类显示到当前编辑面板
+        _checkAllConcurrency: 3,  // 「检测全部」并发上限：每源在后端约占 1 请求线程 + 1 检测线程
+        _checkAllRunning: false,
         isMaximized: false,  // 窗口最大化状态，由 WindowChrome.onStateChange 同步
         _wallRelayoutTimer: null,
         _animWall: false,      // 本次重排是否允许位移动画（仅图片加载导致的重排需要）
@@ -115,8 +118,19 @@ function app() {
             try { saved = await API.loadAllConfig(); } catch (e) { console.warn('load config error:', e); }
 
             this.sources = Array.isArray(saved.cms_src) ? saved.cms_src : [];
-            // 确保每个 source 有默认 listLayout 和运行时 _status 字段
-            this.sources = this.sources.map(s => ({ listLayout: 'poster', supportSearch: true, _status: 'unchecked', _statusCode: null, _checkMsg: '', _searchNote: '', ...s }));
+            // 确保每个 source 有默认 listLayout 和运行时 _status 字段。
+            // 检测状态属于运行时状态：上次退出时未检测完（_status==='checking'）不能带入本次启动，
+            // 否则界面会永远显示「检测中…」，且重启后又读回同一份 checking，怎么重启都一样。
+            this.sources = this.sources.map(s => {
+                const src = { listLayout: 'poster', supportSearch: true, _status: 'unchecked', _statusCode: null, _checkMsg: '', _searchNote: '', ...s };
+                if (src._status === 'checking' || !['ok', 'error', 'unchecked'].includes(src._status)) {
+                    src._status = 'unchecked';
+                    src._statusCode = null;
+                    src._checkMsg = '';
+                    src._searchNote = '';
+                }
+                return src;
+            });
             this.cfg = Object.assign({}, defCfg, saved.cms_cfg || {});
             this.cfg.cardTags = Object.assign({}, defCfg.cardTags, (saved.cms_cfg && saved.cms_cfg.cardTags) || (this.cfg.cardTags || {}));
             this.fav = Array.isArray(saved.cms_fav) ? saved.cms_fav : [];
@@ -347,12 +361,19 @@ function app() {
         },
 
         _saveTimer: null,
+        _sanitizeSourcesForSave() {
+            // 检测中的 _status 不落盘：检测中途若触发保存（其它源检测完更新搜索开关、改设置等）
+            // 或程序退出，把 checking 写进配置会让下次启动一直停在「检测中…」。
+            return this.sources.map(s => (s._status === 'checking'
+                ? { ...s, _status: 'unchecked', _statusCode: null, _checkMsg: '', _searchNote: '' }
+                : s));
+        },
         saveAllDataDebounced() {
             if (this._saveTimer) clearTimeout(this._saveTimer);
             this._saveTimer = setTimeout(() => {
                 API.saveAllConfig({
                     cms_cfg: this.cfg,
-                    cms_src: this.sources,
+                    cms_src: this._sanitizeSourcesForSave(),
                     cms_fav: this.fav,
                     cms_his: this.his,
                     cms_search_hist: this.searchHistory
@@ -1150,12 +1171,19 @@ function app() {
 
         // ── 拉取源对应的分类（用于编辑源时的黑名单选择器） ──
         async fetchSourceClasses(url) {
-            if (!url || url.length < 10) return;
-            if (this._urlFetchTimer) clearTimeout(this._urlFetchTimer);
+            if (this._urlFetchTimer) { clearTimeout(this._urlFetchTimer); this._urlFetchTimer = null; }
+            const target = String(url || '').trim();
+            const seq = ++this._urlFetchSeq;
+            this.sourceClassesFetched = [];
+            if (!target || target.length < 10) {
+                this.sourceClassesLoading = false;
+                return;
+            }
             this.sourceClassesLoading = true;
             this._urlFetchTimer = setTimeout(async () => {
                 try {
-                    const data = await API.getClasses(url);
+                    const data = await API.getClasses(target);
+                    if (seq !== this._urlFetchSeq) return; // 已切换到其它源或修改了地址
                     let cls = [];
                     if (Array.isArray(data.class)) cls = data.class;
                     else if (Array.isArray(data.list)) cls = data.list;
@@ -1165,10 +1193,11 @@ function app() {
                     else cls = [];
                     this.sourceClassesFetched = cls;
                 } catch (e) {
+                    if (seq !== this._urlFetchSeq) return;
                     console.warn('fetchSourceClasses error:', e);
                     this.sourceClassesFetched = [];
                 } finally {
-                    this.sourceClassesLoading = false;
+                    if (seq === this._urlFetchSeq) this.sourceClassesLoading = false;
                 }
             }, 600);
         },
@@ -1193,6 +1222,8 @@ function app() {
         addSource() {
             this.editingIdx = null;
             this.editingSource = { name: '', url: '', supportSearch: true, skipIntro: false, introTime: 0, skipOutro: false, outroTime: 0, blacklist: '', listLayout: 'poster' };
+            this._urlFetchSeq++;
+            if (this._urlFetchTimer) { clearTimeout(this._urlFetchTimer); this._urlFetchTimer = null; }
             this.sourceClassesFetched = [];
             this.sourceClassesLoading = false;
             this.showSourceBlacklistPicker = false;
@@ -1202,6 +1233,8 @@ function app() {
         editSource(i) {
             this.editingIdx = i;
             this.editingSource = { supportSearch: true, skipIntro: false, introTime: 0, skipOutro: false, outroTime: 0, blacklist: '', listLayout: 'poster', ...this.sources[i] };
+            this._urlFetchSeq++;
+            if (this._urlFetchTimer) { clearTimeout(this._urlFetchTimer); this._urlFetchTimer = null; }
             this.sourceClassesFetched = [];
             this.sourceClassesLoading = false;
             this.showSourceBlacklistPicker = true; // 编辑时自动展开
@@ -1447,7 +1480,7 @@ function app() {
         // ── API源连接检测（连搜索一起检测，自动判断搜索开关）──
         async checkSourceStatus(index) {
             const src = this.sources[index];
-            if (!src || !src.url) return;
+            if (!src || !src.url || src._status === 'checking') return;
             src._status = 'checking';
             src._checkMsg = '检测中…';
             src._searchNote = '';
@@ -1459,7 +1492,6 @@ function app() {
                     // 后端明确返回 true/false 时才自动覆盖本地搜索开关；null(未知) 不改动
                     if (result.support_search === true || result.support_search === false) {
                         src.supportSearch = result.support_search;
-                        this.saveSources();
                     }
                     if (result.support_search === true) src._checkMsg = '连通正常 · 支持搜索';
                     else if (result.support_search === false) src._checkMsg = '连通正常 · 不支持搜索（已自动关闭）';
@@ -1474,6 +1506,8 @@ function app() {
                 src._status = 'error';
                 src._statusCode = 0;
                 src._checkMsg = '检测异常：' + (e && e.message ? e.message : e);
+            } finally {
+                this.saveSources();
             }
         },
 
@@ -1488,8 +1522,25 @@ function app() {
         },
 
         async checkAllSources() {
-            const promises = this.sources.map((s, i) => this.checkSourceStatus(i));
-            await Promise.all(promises);
+            // 限制并发数（默认 3）：原先 Promise.all 一次性打出全部源的检测请求，
+            // 每个请求在后端各占 1 个 Flask 线程 + 1 个带 45s 硬超时的检测线程，
+            // 源多/有死源时会瞬间堆出大量并发连接与线程。这里用固定数量 worker 拉取队列。
+            if (this._checkAllRunning) return;
+            this._checkAllRunning = true;
+            const indexes = this.sources.map((s, i) => i);
+            const concurrency = Math.max(1, Math.min(Number(this._checkAllConcurrency) || 3, indexes.length || 1));
+            let cursor = 0;
+            const worker = async () => {
+                while (cursor < indexes.length) {
+                    const i = indexes[cursor++];
+                    await this.checkSourceStatus(i);
+                }
+            };
+            try {
+                await Promise.all(Array.from({ length: concurrency }, worker));
+            } finally {
+                this._checkAllRunning = false;
+            }
         },
 
         parsePlayGroups(item) {

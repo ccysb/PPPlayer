@@ -652,12 +652,12 @@
           <p class="ts-hint u-mb-2">勾选后该分类在本源下隐藏。</p>
           <div x-show="showSourceBlacklistPicker" x-cloak class="u-flex u-wrap u-gap-1-5 u-mt-2">
             <div x-show="sourceClassesLoading" x-cloak class="u-text-sm u-text-ink-3 u-py-3">正在加载分类…</div>
-            <div x-show="!sourceClassesLoading && (sourceClassesFetched.length || allClassesList.length)" class="u-flex u-justify-between u-wrap u-gap-1-5">
-              <template x-for="c in (sourceClassesFetched.length ? sourceClassesFetched : allClassesList)" :key="c.type_id">
+            <div x-show="!sourceClassesLoading && sourceClassesFetched.length" class="u-flex u-justify-between u-wrap u-gap-1-5">
+              <template x-for="c in sourceClassesFetched" :key="c.type_id">
                 <button @click="toggleSourceBlacklist(c)" type="button" class="ts-chip" :class="isSourceBlacklisted(c)?'is-selected':''" x-text="c.type_name"></button>
               </template>
             </div>
-            <p x-show="!sourceClassesLoading && !sourceClassesFetched.length && !allClassesList.length" x-cloak class="u-text-sm u-text-ink-3 u-py-3">请输入完整 API 地址以加载分类列表。</p>
+            <p x-show="!sourceClassesLoading && !sourceClassesFetched.length" x-cloak class="u-text-sm u-text-ink-3 u-py-3">暂无分类：请输入可访问的完整 API 地址。</p>
           </div>
         </div>
       </div>

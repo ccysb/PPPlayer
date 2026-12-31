@@ -116,11 +116,24 @@ def _probe_format(endpoint: str) -> str | None:
     return None
 
 
+def clear_format_cache(base_url: str | None = None) -> None:
+    """清除接口格式探测缓存。网络环境切换后（例如关闭代理）重新探测，避免沿用
+    之前探测失败时回退的默认值；传 None 清空全部。"""
+    if base_url is None:
+        _format_cache.clear()
+        return
+    raw = (base_url or "").strip()
+    for key in (raw, raw.rstrip("/"), raw.rstrip("/") + "/"):
+        _format_cache.pop(key, None)
+
+
 def detect_format(base_url: str) -> str:
     """基于内容探测源类型（json/xml），带缓存。
 
     地址识别不可靠时以实际返回为准；仅在站点根（被补了标准路径）时，
     额外把 /xml/ 作为飞飞 XML 的兜底候选。
+    探测全部失败（网络不通等）时返回默认 "json" 但**不写入缓存**，网络恢复后
+    下一次调用会重新探测，不会把失败时猜的默认值永久固化。
     """
     if base_url in _format_cache:
         return _format_cache[base_url]
@@ -132,13 +145,17 @@ def detect_format(base_url: str) -> str:
         candidates.append(base + "/xml/")
 
     result = "json"  # 默认 JSON（苹果 CMS 最普遍）
+    probed = False
     for ep in candidates:
         fmt = _probe_format(ep)
+        if fmt:
+            probed = True
         if fmt == "json":
             result = "json"
             break
         if fmt == "xml":
             result = "xml"
             break
-    _format_cache[base_url] = result
+    if probed:
+        _format_cache[base_url] = result
     return result

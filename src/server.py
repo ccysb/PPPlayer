@@ -13,7 +13,8 @@ from .parser.sniffer import parse_play_url
 from .parser.m3u8_filter import filter_m3u8, filter_m3u8_text, USER_AGENT
 from .cms.detector import detect_cms
 from .cms.base import CMSNoSearchError
-from .cms.http import _TlsHappyEyeballsAdapter
+from .cms.http import _TlsHappyEyeballsAdapter, reset_cms_connections
+from .cms.endpoint import clear_format_cache
 from .net_proxy import SystemCertAdapter, bind_session, proxy_kwargs
 from .config_store import load_all, save_all
 
@@ -453,6 +454,11 @@ def create_app() -> Flask:
         if not source:
             return jsonify({"error": "Missing source"}), 400
 
+        # 每次检测前丢弃旧连接池与旧格式探测缓存：用户可能在两次检测之间切换了
+        # 网络环境（如关闭代理），不能用上一轮残留的连接/失败时的默认判定结果。
+        reset_cms_connections()
+        clear_format_cache(source)
+
         def _do_check():
             # 注意：本函数在 _run_with_timeout 的守护线程中执行，Flask 请求/应用上下文
             # 仅在线程局部存在、在子线程中不可用；因此这里只能返回纯 dict，
@@ -522,17 +528,26 @@ def create_app() -> Flask:
                     "message": "检测超时：源站响应过慢（%d 秒未返回），已中止" % int(CHECK_TIMEOUT),
                 },
             )
+            if isinstance(result, dict) and result.get("status") == "error":
+                # 超时/失败时可能有后台检测线程仍卡在半开连接上：清掉连接池，
+                # 让下一次检测与后续播放/列表请求立即建立全新连接（无需重启软件）。
+                reset_cms_connections()
             return jsonify(result)
         except req.exceptions.HTTPError as e:
+            reset_cms_connections()
             status_code = e.response.status_code if e.response else 0
             return jsonify({"status": "error", "code": status_code, "message": str(e)})
         except req.exceptions.ConnectionError as e:
+            reset_cms_connections()
             return jsonify({"status": "error", "code": 0, "message": _classify_connection_error(e)})
         except OSError as e:  # DNS 解析失败等系统层错误（requests 未统一包装）
+            reset_cms_connections()
             return jsonify({"status": "error", "code": 0, "message": _classify_connection_error(e)})
         except req.exceptions.Timeout:
+            reset_cms_connections()
             return jsonify({"status": "error", "code": 0, "message": "连接超时"})
         except Exception as e:
+            reset_cms_connections()
             return jsonify({"status": "error", "code": 0, "message": str(e)})
 
     # ── 独立播放窗口页面 ──────────────────────────────────
